@@ -540,8 +540,12 @@ export async function fetchPlaceHours(req: HoursRequest): Promise<PlaceHours> {
   try {
     detail = await getJson(url);
   } catch (err) {
+    const cause =
+      err instanceof Error
+        ? (err.message.match(/HTTP \d+/) ?? ['network error'])[0]
+        : 'network error';
     throw new UpstreamUnavailableError(
-      `Google place details temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      `Google place details temporarily unavailable (${cause}).`,
     );
   }
   const { hours, note, placeId } = parseHours(detail, req.timezone);

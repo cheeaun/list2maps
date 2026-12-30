@@ -15,10 +15,12 @@ shareable `/?list=<link>` URL for the converted list.
 
 No Google account, no API key, no app to install.
 
+**Live:** [list2maps.cheeaun.workers.dev](https://list2maps.cheeaun.workers.dev)
+
 ## Try it
 
-- [SG vegetarian eats — 591 places](https://maps.app.goo.gl/JbTrPGaEyfKGRdkQ6)
-- [SG public spaces (POPS) — 34 places](https://maps.app.goo.gl/pqa6pHk9wDWgr5RP8)
+- [SG vegetarian eats — 591 places](https://list2maps.cheeaun.workers.dev/?list=https%3A%2F%2Fmaps.app.goo.gl%2FJbTrPGaEyfKGRdkQ6) ([source list](https://maps.app.goo.gl/JbTrPGaEyfKGRdkQ6))
+- [SG public spaces (POPS) — 34 places](https://list2maps.cheeaun.workers.dev/?list=https%3A%2F%2Fmaps.app.goo.gl%2Fpqa6pHk9wDWgr5RP8) ([source list](https://maps.app.goo.gl/pqa6pHk9wDWgr5RP8))
 
 ## Features
 
@@ -39,10 +41,11 @@ No Google account, no API key, no app to install.
 - **Mobile-friendly** — map on top, list below, page scrolls, 16px
   inputs so iOS doesn't auto-zoom, no horizontal overflow.
 
-![List2Maps on a phone: map on top, filters and list below](verify-mobile-top.png)
 - **Fast repeat visits** — server-side KV cache, stale-while-revalidate:
   fresh for 4 hours, stale served + background refresh for up to 24
   hours.
+
+![List2Maps on a phone: map on top, filters and list below](verify-mobile-top.png)
 
 ## How it works
 
@@ -124,9 +127,10 @@ npx void deploy --platform cloudflare
 ```
 
 Void opens the browser to sign in to Cloudflare on first deploy,
-provisions the KV namespace, and prints the live URL. Later deploys
-reuse the saved target. For CI, `void init --github` generates a
-workflow (needs a `CLOUDFLARE_API_TOKEN` repo secret).
+provisions the KV namespace, and prints the live URL (currently
+[list2maps.cheeaun.workers.dev](https://list2maps.cheeaun.workers.dev)).
+Later deploys reuse the saved target. For CI, `void init --github`
+generates a workflow (needs a `CLOUDFLARE_API_TOKEN` repo secret).
 
 ## Layout
 

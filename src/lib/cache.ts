@@ -11,6 +11,7 @@
 // because opening hours rarely change mid-week.
 
 import { kv } from 'void/kv';
+import { UpstreamUnavailableError } from './errors';
 
 export const FRESH_SECONDS = 4 * 3600;
 const STALE_SECONDS = 24 * 3600;
@@ -48,13 +49,20 @@ export async function swrGet<T>(
   const raw = await kv.get<Envelope<T>>(key);
   const now = Date.now();
 
-  const refresh = async (): Promise<Envelope<T> | null> => {
+  const refresh = async (): Promise<Envelope<T>> => {
+    const data = await fetcher();
+    const env: Envelope<T> = { fetchedAt: Date.now(), data };
+    await kv.put(key, env, { ttl: staleSeconds });
+    return env;
+  };
+
+  // Upstream throttling is propagated so routes can answer 503
+  // `unavailable: true` and clients can retry instead of caching a stub.
+  const refreshSafe = async (): Promise<Envelope<T> | null> => {
     try {
-      const data = await fetcher();
-      const env: Envelope<T> = { fetchedAt: Date.now(), data };
-      await kv.put(key, env, { ttl: staleSeconds });
-      return env;
-    } catch {
+      return await refresh();
+    } catch (err) {
+      if (err instanceof UpstreamUnavailableError) throw err;
       return null;
     }
   };
@@ -73,12 +81,11 @@ export async function swrGet<T>(
       // Stale but servable: refresh in the background, don't block.
       // Call waitUntil as a method on executionCtx: detaching it loses
       // `this` and workerd throws "Illegal invocation".
+      const ignored = refreshSafe().catch(() => null);
       if (ctx?.executionCtx?.waitUntil) {
-        ctx.executionCtx.waitUntil(refresh());
+        ctx.executionCtx.waitUntil(ignored);
       } else {
-        // No background execution available (e.g. some dev paths):
-        // fire and forget; the response still serves stale data.
-        void refresh();
+        void ignored;
       }
       return {
         data: raw.data,
@@ -88,7 +95,12 @@ export async function swrGet<T>(
       };
     }
     // Expired: fetch live, fall back to the expired value on failure.
-    const fresh = await refresh();
+    let fresh: Envelope<T> | null = null;
+    try {
+      fresh = await refreshSafe();
+    } catch {
+      fresh = null;
+    }
     if (fresh) {
       return {
         data: fresh.data,
@@ -105,10 +117,8 @@ export async function swrGet<T>(
     };
   }
 
-  const fresh = await refresh();
-  if (!fresh) {
-    throw new Error('Upstream fetch failed and nothing is cached yet.');
-  }
+  const fresh = await refreshSafe();
+  if (!fresh) throw new Error('Upstream fetch failed and nothing is cached yet.');
   return {
     data: fresh.data,
     cached: false,

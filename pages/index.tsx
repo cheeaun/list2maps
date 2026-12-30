@@ -5,7 +5,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import type { InferProps } from 'void';
 import type { loader } from './index.server';
 import type { ListData, PlaceEntry, PlaceHours } from '../src/lib/types';
-import { fetchHours, fetchHoursBatch } from '../src/lib/hours-client';
+import { HoursUnavailableError, fetchHours, fetchHoursBatch } from '../src/lib/hours-client';
 import {
   WEEKDAYS,
   isOpenAt,
@@ -114,7 +114,12 @@ export default function IndexPage({ examples }: Props) {
   const [hoursProgress, setHoursProgress] = useState<{
     done: number;
     total: number;
+    failed?: number;
   } | null>(null);
+  const [hoursOptIn, setHoursOptIn] = useState(false);
+  const [hoursFailed, setHoursFailed] = useState(false);
+  const [hoursUnavailable, setHoursUnavailable] = useState<Record<string, boolean>>({});
+  const hoursUnavailableRef = useRef<Record<string, boolean>>({});
   const hoursFetchingRef = useRef(false);
   // Generation token: bumped on list load / time-mode change to cancel
   // in-flight hours batches and ignore stale responses.
@@ -146,6 +151,10 @@ export default function IndexPage({ examples }: Props) {
     setHoursByFid({});
     hoursRef.current = {};
     setHoursProgress(null);
+    setHoursOptIn(false);
+    setHoursFailed(false);
+    setHoursUnavailable({});
+    hoursUnavailableRef.current = {};
     try {
       const r = await fetch(`/api/list?url=${encodeURIComponent(trimmed)}`);
       const j = (await r.json()) as {
@@ -195,17 +204,30 @@ export default function IndexPage({ examples }: Props) {
     if (missing.length === 0) return;
     const gen = hoursGenRef.current;
     hoursFetchingRef.current = true;
+    setHoursFailed(false);
     setHoursProgress({ done: 0, total: missing.length });
     try {
       const merged = await fetchHoursBatch(places, hoursRef.current, {
         onProgress: (p) => {
-          if (gen === hoursGenRef.current) setHoursProgress(p);
+          if (gen === hoursGenRef.current) {
+            setHoursProgress(p);
+            if (p.failed) setHoursFailed(true);
+          }
         },
         isCancelled: () => gen !== hoursGenRef.current,
       });
       if (gen === hoursGenRef.current) {
         hoursRef.current = merged;
         setHoursByFid({ ...merged });
+        const stillMissing = missing
+          .map((p) => p.fid!)
+          .filter((fid) => !merged[fid]);
+        if (stillMissing.length > 0) {
+          const next = { ...hoursUnavailableRef.current };
+          for (const fid of stillMissing) next[fid] = true;
+          hoursUnavailableRef.current = next;
+          setHoursUnavailable(next);
+        }
       }
     } finally {
       if (gen === hoursGenRef.current) {
@@ -215,13 +237,19 @@ export default function IndexPage({ examples }: Props) {
     }
   }, []);
 
-  // Time filters need hours: fetch them for the whole list in the
-  // background (server-cached per place, so repeat visits are fast).
+  // Bulk hours loading is opt-in: Google throttles automated per-place
+  // lookups, so don't fire hundreds of requests just because a time filter
+  // was clicked. Individual place selection still fetches on demand.
   useEffect(() => {
-    if ((timeMode === 'now' || timeMode === 'at') && list) {
+    if ((timeMode === 'now' || timeMode === 'at') && hoursOptIn && list) {
       void ensureHours(list.places);
     }
-  }, [timeMode, list, ensureHours]);
+  }, [timeMode, hoursOptIn, list, ensureHours]);
+
+  const loadAllHours = useCallback(() => {
+    setHoursOptIn(true);
+    if (list) void ensureHours(list.places);
+  }, [list, ensureHours]);
 
   // Switching back to "Any time" cancels any in-flight hours batch.
   useEffect(() => {
@@ -239,8 +267,19 @@ export default function IndexPage({ examples }: Props) {
         const h = await fetchHours(place);
         hoursRef.current = { ...hoursRef.current, [place.fid]: h };
         setHoursByFid({ ...hoursRef.current });
-      } catch {
-        // Hours stay unknown; the list still works.
+        if (hoursUnavailableRef.current[place.fid]) {
+          const next = { ...hoursUnavailableRef.current };
+          delete next[place.fid];
+          hoursUnavailableRef.current = next;
+          setHoursUnavailable(next);
+        }
+      } catch (e) {
+        if (e instanceof HoursUnavailableError) {
+          const next = { ...hoursUnavailableRef.current, [place.fid]: true };
+          hoursUnavailableRef.current = next;
+          setHoursUnavailable(next);
+        }
+        // Hours stay unknown/unavailable; the list still works.
       }
     }
   }, []);
@@ -268,7 +307,10 @@ export default function IndexPage({ examples }: Props) {
       );
     }
     if (country !== 'all') out = out.filter((p) => p.country === country);
-    if (timeMode === 'now' || timeMode === 'at') {
+    // Until bulk hours are opted into, keep all rows visible so places
+    // can be selected individually; strict filtering starts once hours
+    // loading is requested and narrows as results arrive.
+    if ((timeMode === 'now' || timeMode === 'at') && hoursOptIn) {
       out = out.filter((p) => {
         if (!p.fid || !p.timezone) return false;
         const h = hoursByFid[p.fid];
@@ -289,11 +331,25 @@ export default function IndexPage({ examples }: Props) {
       out = [...out].sort((a, b) => a.name.localeCompare(b.name));
     }
     return out;
-  }, [list, query, country, timeMode, openAt, sort, hoursByFid]);
+  }, [list, query, country, timeMode, openAt, sort, hoursByFid, hoursOptIn]);
 
   const hoursLoaded = useMemo(
     () => Object.keys(hoursByFid).length,
     [hoursByFid],
+  );
+  const hoursEligible = useMemo(
+    () =>
+      list
+        ? list.places.filter(
+            (p) =>
+              p.fid &&
+              p.cid[0] !== null &&
+              p.cid[1] !== null &&
+              p.lat !== null &&
+              p.lng !== null,
+          ).length
+        : 0,
+    [list],
   );
 
   // Keep the ref current: map handlers created once on mount read the
@@ -801,6 +857,9 @@ export default function IndexPage({ examples }: Props) {
                 {hoursProgress && (
                   <div className="progress">
                     Fetching hours… {hoursProgress.done}/{hoursProgress.total}
+                    {hoursProgress.failed
+                      ? ` · ${hoursProgress.failed} throttled`
+                      : ''}
                     <div className="bar">
                       <div
                         style={{
@@ -811,11 +870,30 @@ export default function IndexPage({ examples }: Props) {
                   </div>
                 )}
                 {(timeMode === 'now' || timeMode === 'at') && (
-                  <p className="hint">
-                    Open-now checks run in each place&apos;s local time (derived
-                    from coordinates, approximate outside mapped regions).
-                    Places without listed hours are hidden by this filter.
-                  </p>
+                  <div className="hint">
+                    <p>
+                      Open-now checks run in each place&apos;s local time (derived
+                      from coordinates, approximate outside mapped regions).
+                      Places without listed hours are hidden by this filter.
+                    </p>
+                    {hoursEligible > 0 && (
+                      <p>
+                        Hours loaded for {hoursLoaded} of {hoursEligible} places.{' '}
+                        {!hoursProgress && hoursLoaded < hoursEligible && (
+                          <button
+                            type="button"
+                            className="linklike"
+                            onClick={loadAllHours}
+                          >
+                            {hoursFailed
+                              ? 'Retry throttled hours'
+                              : `Load hours for all ${hoursEligible} places`}
+                          </button>
+                        )}
+                        {' '}Google may rate-limit bulk loads.
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -840,7 +918,9 @@ export default function IndexPage({ examples }: Props) {
                     )}
                     {selectedStatus === 'unknown' &&
                       (selected.fid
-                        ? 'Hours not listed'
+                        ? hoursUnavailable[selected.fid]
+                          ? 'Hours temporarily unavailable (Google rate limit)'
+                          : 'Hours not listed'
                         : 'Custom pin — no Google place, so no hours')}
                   </p>
                   {selectedHours?.hours && (
@@ -904,7 +984,9 @@ export default function IndexPage({ examples }: Props) {
                               ? 'Open now'
                               : status === 'closed'
                                 ? 'Closed now'
-                                : 'Hours unknown'
+                                : p.fid && hoursUnavailable[p.fid]
+                                  ? 'Hours temporarily unavailable'
+                                  : 'Hours unknown'
                           }
                         />
                       </button>

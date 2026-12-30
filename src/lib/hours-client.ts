@@ -4,6 +4,17 @@
 import type { HoursBatchItemResult, HoursQuery, PlaceEntry, PlaceHours } from './types';
 
 const BATCH_SIZE = 20;
+const MAX_RETRIES = 2;
+
+/** Google's place endpoint throttled/failed; retry later, don't cache as "no hours". */
+export class HoursUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HoursUnavailableError';
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function toHoursQuery(place: PlaceEntry): HoursQuery | null {
   if (
@@ -40,21 +51,32 @@ export async function fetchHours(place: PlaceEntry): Promise<PlaceHours> {
     tz: q.tz!,
   });
   const r = await fetch(`/api/hours?${params.toString()}`);
-  const j = (await r.json()) as { error?: string; data?: PlaceHours };
-  if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+  const j = (await r.json()) as {
+    error?: string;
+    data?: PlaceHours;
+    unavailable?: boolean;
+  };
+  if (!r.ok) {
+    if (j.unavailable || r.status === 429 || r.status === 503) {
+      throw new HoursUnavailableError(j.error ?? `HTTP ${r.status}`);
+    }
+    throw new Error(j.error ?? `HTTP ${r.status}`);
+  }
   return j.data as PlaceHours;
 }
 
 export interface BatchProgress {
   done: number;
   total: number;
+  /** Number of places whose hours could not be fetched (throttled/failed). */
+  failed?: number;
 }
 
 /**
  * Fetch hours for every qualifying place that has no result yet, in
- * batches of 20 with bounded chunk concurrency. Transient failures are
- * left out of the result map so they can be retried later, rather than
- * being mistaken for "hours not listed". Calls onProgress after each batch.
+ * batches of 20 with low concurrency and exponential backoff + jitter.
+ * Failures are left out of the result map so they can be retried later,
+ * never cached as "hours not listed". Calls onProgress after each batch.
  */
 export async function fetchHoursBatch(
   places: PlaceEntry[],
@@ -80,12 +102,21 @@ export async function fetchHoursBatch(
   }
   let next = 0;
   let done = 0;
+  const failed = new Set<string>();
 
   const worker = async () => {
     while (next < chunks.length) {
       if (opts.isCancelled?.()) return;
       const chunk = chunks[next++];
-      if (!opts.isCancelled?.()) {
+      let pending = chunk.map((q) => q.fid);
+
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        if (opts.isCancelled?.()) return;
+        if (attempt > 0) {
+          await sleep((attempt === 1 ? 800 : 2400) + Math.random() * 400);
+          if (opts.isCancelled?.()) return;
+        }
+        const stillFailed: string[] = [];
         try {
           const r = await fetch('/api/hours-batch', {
             method: 'POST',
@@ -97,20 +128,29 @@ export async function fetchHoursBatch(
             if (!opts.isCancelled?.()) {
               for (const item of j.results ?? []) {
                 if (item.ok && item.data) results[item.fid] = item.data;
+                else stillFailed.push(item.fid);
               }
             }
+          } else {
+            stillFailed.push(...pending);
           }
         } catch {
-          // Network error: leave these places unrecorded so a later pass retries.
+          stillFailed.push(...pending);
         }
+        pending = stillFailed;
+        if (pending.length === 0) break;
       }
-      done += chunk.length;
-      if (!opts.isCancelled?.()) opts.onProgress?.({ done, total });
+
+      if (!opts.isCancelled?.()) {
+        for (const fid of pending) failed.add(fid);
+        done += chunk.length;
+        opts.onProgress?.({ done, total, failed: failed.size });
+      }
     }
   };
 
   await Promise.all(
-    Array.from({ length: Math.min(opts.concurrency ?? 3, chunks.length) }, worker),
+    Array.from({ length: Math.min(opts.concurrency ?? 2, chunks.length) }, worker),
   );
   return results;
 }

@@ -1,18 +1,24 @@
 // SWR cache over Cloudflare KV (via `void/kv`).
 //
 // Chee's spec: cache for 4 hours. Implemented as stale-while-revalidate:
-//   - age < 4h: serve the cached value, no upstream call.
-//   - 4h <= age < 24h: serve the cached value AND refresh in the
-//     background (ExecutionContext.waitUntil, when available).
-//   - age >= 24h (or missing): fetch live; if that fails and a stale
-//     value exists, serve the stale value instead of erroring.
-// The KV entry itself lives 24h; the 4h freshness window is enforced
-// in code via the stored fetchedAt timestamp.
+//   - age < freshSeconds: serve the cached value, no upstream call.
+//   - freshSeconds <= age < staleSeconds: serve the cached value AND
+//     refresh in the background (ExecutionContext.waitUntil, when available).
+//   - age >= staleSeconds (or missing): fetch live; if that fails and a
+//     stale value exists, serve the stale value instead of erroring.
+// The KV entry lives staleSeconds; freshness windows are enforced in code
+// via the stored fetchedAt timestamp. Place hours use longer windows
+// because opening hours rarely change mid-week.
 
 import { kv } from 'void/kv';
 
 export const FRESH_SECONDS = 4 * 3600;
 const STALE_SECONDS = 24 * 3600;
+
+export interface SwrOptions {
+  freshSeconds?: number;
+  staleSeconds?: number;
+}
 
 interface Envelope<T> {
   fetchedAt: number; // epoch ms
@@ -34,8 +40,11 @@ export async function swrGet<T>(
   key: string,
   fetcher: () => Promise<T>,
   ctx?: WaitUntilable,
+  opts: SwrOptions = {},
 ): Promise<SwrResult<T>> {
   if (key.length > 512) throw new Error('Cache key too long.');
+  const freshSeconds = opts.freshSeconds ?? FRESH_SECONDS;
+  const staleSeconds = opts.staleSeconds ?? STALE_SECONDS;
   const raw = await kv.get<Envelope<T>>(key);
   const now = Date.now();
 
@@ -43,7 +52,7 @@ export async function swrGet<T>(
     try {
       const data = await fetcher();
       const env: Envelope<T> = { fetchedAt: Date.now(), data };
-      await kv.put(key, env, { ttl: STALE_SECONDS });
+      await kv.put(key, env, { ttl: staleSeconds });
       return env;
     } catch {
       return null;
@@ -52,7 +61,7 @@ export async function swrGet<T>(
 
   if (raw) {
     const ageSeconds = (now - raw.fetchedAt) / 1000;
-    if (ageSeconds < FRESH_SECONDS) {
+    if (ageSeconds < freshSeconds) {
       return {
         data: raw.data,
         cached: true,
@@ -60,11 +69,12 @@ export async function swrGet<T>(
         fetchedAt: new Date(raw.fetchedAt).toISOString(),
       };
     }
-    if (ageSeconds < STALE_SECONDS) {
+    if (ageSeconds < staleSeconds) {
       // Stale but servable: refresh in the background, don't block.
-      const waitUntil = ctx?.executionCtx?.waitUntil;
-      if (waitUntil) {
-        waitUntil(refresh());
+      // Call waitUntil as a method on executionCtx: detaching it loses
+      // `this` and workerd throws "Illegal invocation".
+      if (ctx?.executionCtx?.waitUntil) {
+        ctx.executionCtx.waitUntil(refresh());
       } else {
         // No background execution available (e.g. some dev paths):
         // fire and forget; the response still serves stale data.

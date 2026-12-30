@@ -99,6 +99,9 @@ body {
 .progress .bar { height: 6px; background: #e5e5e5; border-radius: 3px; margin-top: 4px; overflow: hidden; }
 .progress .bar div { height: 100%; background: #0f766e; transition: width 0.2s; }
 .hint { margin: 0; font-size: 12.5px; color: #777; line-height: 1.45; }
+.hint p { margin: 0 0 4px; }
+.hint p:last-child { margin-bottom: 0; }
+.hint .linklike { font-size: 12.5px; }
 
 .detail {
   position: relative; border: 1px solid #d6e8e5; background: #f2faf9;

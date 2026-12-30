@@ -7,13 +7,15 @@
 
 import { defineHandler } from 'void';
 import { swrGet } from '../../src/lib/cache';
+import { UpstreamUnavailableError } from '../../src/lib/errors';
 import { fetchPlaceHours } from '../../src/lib/google';
 import { checkRateLimit, clientIp } from '../../src/lib/ratelimit';
 import { validateHoursQuery } from '../../src/lib/validation';
+import { HOURS_SWR } from './hours';
 import type { HoursBatchItemResult } from '../../src/lib/types';
 
 const MAX_ITEMS = 20;
-const CONCURRENCY = 6;
+const CONCURRENCY = 3;
 
 export const POST = defineHandler(async (c) => {
   const limit = checkRateLimit('hours-batch', clientIp((n) => c.req.header(n)), 60);
@@ -61,12 +63,18 @@ export const POST = defineHandler(async (c) => {
       const i = next++;
       const req = requests[i];
       try {
-        const r = await swrGet(`hours:${req.fid}`, () => fetchPlaceHours(req), c);
+        const r = await swrGet(
+          `hours:${req.fid}`,
+          () => fetchPlaceHours(req),
+          c,
+          HOURS_SWR,
+        );
         results[i] = { fid: req.fid, ok: true, data: r.data };
       } catch (err) {
         results[i] = {
           fid: req.fid,
           ok: false,
+          unavailable: err instanceof UpstreamUnavailableError,
           error: err instanceof Error ? err.message : String(err),
         };
       }

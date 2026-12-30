@@ -28,8 +28,9 @@ manual for the next session.
   places per request, bounded concurrency, per-fid SWR cache.
 - `src/lib/google.ts` — resolve + getlist + preview/place + hours
   parser. Ported from the proven Want-to-go regenerate script.
-- `src/lib/cache.ts` — SWR over `void/kv`: 4h fresh, 24h stale with
-  background refresh via `executionCtx.waitUntil`.
+- `src/lib/cache.ts` — SWR over `void/kv`: 4h fresh / 24h stale for
+  lists (24h/7d for successfully fetched hours), with background
+  refresh via `executionCtx.waitUntil`.
 - `src/lib/geo.ts` — country + IANA timezone from coordinates/address
   (longitude bands for large countries, fixed-offset fallback).
 - `src/lib/time.ts` — open-now / open-at evaluation per timezone.
@@ -65,11 +66,16 @@ manual for the next session.
   Guard `popup.on('close', () => setSelected(null))` with an identity
   check against `selectedRef.current`; otherwise removing the old
   popup while selecting a new place clears the new selection.
-- **Cancel hours batches on list/mode changes.** `hoursGenRef` and
-  `listGenRef` guard against stale responses and overlapping batches;
-  `fetchHoursBatch` uses `/api/hours-batch` and omits transient
-  failures from its result map so they can be retried (never cache a
-  failed fetch as `not_listed`).
+- **Hours are on-demand + opt-in bulk; never cache throttled stubs.**
+  Google returns a small HTTP 200 stub with no `ChIJ` place id when
+  `preview/place` is rate-limited (especially from Cloudflare's shared
+  egress IPs). `fetchPlaceHours` throws `UpstreamUnavailableError` for
+  such responses (and non-OK HTTP), so `swrGet` never writes them to KV
+  and the UI shows "temporarily unavailable" with a retry instead of
+  a false "Hours not listed". Time filters no longer auto-fetch hours;
+  `hoursOptIn` + `hoursGenRef`/`listGenRef` cancel overlapping batches,
+  and `fetchHoursBatch` uses `/api/hours-batch` with low concurrency,
+  exponential backoff + jitter, and omits failures so they can retry.
 - **`npm run typecheck` runs `void prepare` first** (`pretypecheck`),
   otherwise `tsc` fails on a fresh clone with a missing
   `.void/tsconfig.json`.

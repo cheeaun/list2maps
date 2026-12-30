@@ -27,9 +27,11 @@ No Google account, no API key, no app to install.
 - **Every place, one call** — a single `getlist` fetch returns the
   whole list: name, address, coordinates, CID and `/g/` feature id.
 - **Opening hours on demand** — one `preview/place` call per place,
-  fetched lazily in cancellable batches of 20 when you select a place
-  or use a time filter. Places without a `/g/` id or CID (custom pins)
-  stay in the list and are marked as having no hours.
+  fetched when you select a place. Time filters can optionally load
+  hours for the whole list in cancellable, backoff-protected batches of
+  20. Places without a `/g/` id or CID (custom pins) stay in the list
+  and are marked as having no hours; throttled lookups are never cached
+  as "hours not listed".
 - **Time filters that respect timezones** — "Open now" and "Open at
   [time] for [1–6 hours]" are evaluated in each place's local time,
   including overnight hours. Timezones are derived from coordinates
@@ -42,8 +44,8 @@ No Google account, no API key, no app to install.
   inputs so iOS doesn't auto-zoom, no horizontal overflow.
 
 - **Fast repeat visits** — server-side KV cache, stale-while-revalidate:
-  fresh for 4 hours, stale served + background refresh for up to 24
-  hours.
+  lists fresh for 4 hours (stale up to 24 hours), successfully fetched
+  hours fresh for 24 hours (stale up to 7 days).
 
 ![List2Maps on a phone: map on top, filters and list below](verify-mobile-top.png)
 
@@ -79,7 +81,10 @@ mobile-friendly (map on top, list below, page scrolls).
   large countries and a fixed-offset fallback elsewhere), so DST and
   regional border transitions can be approximate.
 - Public API routes have best-effort per-isolate rate limits and
-  restrict outbound link fetches to Google hosts.
+  restrict outbound link fetches to Google hosts. Bulk `preview/place`
+  lookups from Cloudflare's shared egress IPs can still be throttled by
+  Google; hours are fetched on demand with an opt-in bulk load and
+  retry/backoff rather than automatically for every time-filter click.
 - The pb template for place details can go stale: if hours fetches
   start failing across the board, capture a fresh one from any place
   page's `/maps/preview/place` preload link and replace `PB_TEMPLATE`
@@ -151,7 +156,7 @@ generates a workflow (needs a `CLOUDFLARE_API_TOKEN` repo secret).
 - `src/lib/geo.ts` — country + IANA timezone from coordinates/address.
 - `src/lib/time.ts` — open-now / open-at evaluation per timezone.
 - `src/lib/hours-client.ts` — client hours fetching + cancellable batching.
-- `src/lib/validation.ts`, `src/lib/ratelimit.ts` — API input checks and
-  best-effort rate limiting.
+- `src/lib/validation.ts`, `src/lib/ratelimit.ts`, `src/lib/errors.ts` —
+  API input checks, best-effort rate limiting, upstream-unavailable errors.
 - `verify-*.png` — screenshot verification captures (real data, both
   example lists).

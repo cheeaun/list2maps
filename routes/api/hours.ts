@@ -10,9 +10,14 @@
 
 import { defineHandler } from 'void';
 import { swrGet } from '../../src/lib/cache';
+import { UpstreamUnavailableError } from '../../src/lib/errors';
 import { fetchPlaceHours } from '../../src/lib/google';
 import { checkRateLimit, clientIp } from '../../src/lib/ratelimit';
 import { validateHoursQuery } from '../../src/lib/validation';
+
+// Hours rarely change mid-week; cache successful lookups longer to avoid
+// hammering Google's internal endpoint on repeat visits.
+export const HOURS_SWR = { freshSeconds: 24 * 3600, staleSeconds: 7 * 24 * 3600 };
 
 export const GET = defineHandler(async (c) => {
   const limit = checkRateLimit('hours', clientIp((n) => c.req.header(n)), 600);
@@ -39,7 +44,12 @@ export const GET = defineHandler(async (c) => {
   }
 
   try {
-    const result = await swrGet(`hours:${req.fid}`, () => fetchPlaceHours(req), c);
+    const result = await swrGet(
+      `hours:${req.fid}`,
+      () => fetchPlaceHours(req),
+      c,
+      HOURS_SWR,
+    );
     return c.json({
       data: result.data,
       cached: result.cached,
@@ -47,6 +57,10 @@ export const GET = defineHandler(async (c) => {
       fetchedAt: result.fetchedAt,
     });
   } catch (err) {
+    if (err instanceof UpstreamUnavailableError) {
+      c.header('Retry-After', '60');
+      return c.json({ error: err.message, unavailable: true }, 503);
+    }
     const message = err instanceof Error ? err.message : String(err);
     return c.json({ error: message }, 502);
   }

@@ -84,4 +84,6 @@ export interface HoursBatchItemResult {
   ok: boolean;
   data?: PlaceHours;
   error?: string;
+  /** True when the upstream throttled/failed rather than reporting no hours. */
+  unavailable?: boolean;
 }

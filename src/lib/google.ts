@@ -7,6 +7,7 @@
 // is against Maps ToS. The official Places API (New) is the supported
 // route. Rating / review count / category are NOT in either response.
 
+import { UpstreamUnavailableError } from './errors';
 import { countryAndTimezone } from './geo';
 import { FID_RE, ValidationError, validateListInput, validateRedirectLocation } from './validation';
 import type { ListData, OpeningHours, PlaceEntry, PlaceHours } from './types';
@@ -535,8 +536,23 @@ export async function fetchPlaceHours(req: HoursRequest): Promise<PlaceHours> {
     encodeURIComponent(req.name) +
     '&pb=' +
     encodeURIComponent(pb);
-  const detail = await getJson(url);
+  let detail: unknown;
+  try {
+    detail = await getJson(url);
+  } catch (err) {
+    throw new UpstreamUnavailableError(
+      `Google place details temporarily unavailable: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   const { hours, note, placeId } = parseHours(detail, req.timezone);
+  // A valid place response includes a ChIJ place id. A tiny stub with no
+  // place id is Google's throttled/soft-blocked response, NOT "no hours
+  // listed" — throwing keeps it out of the KV cache so it can be retried.
+  if (!hours && !placeId) {
+    throw new UpstreamUnavailableError(
+      'Google returned an incomplete place response (likely rate-limited).',
+    );
+  }
   if (!hours) {
     return { status: 'not_listed', hours: null, note, placeId };
   }

@@ -35,6 +35,7 @@ export async function swrGet<T>(
   fetcher: () => Promise<T>,
   ctx?: WaitUntilable,
 ): Promise<SwrResult<T>> {
+  if (key.length > 512) throw new Error('Cache key too long.');
   const raw = await kv.get<Envelope<T>>(key);
   const now = Date.now();
 

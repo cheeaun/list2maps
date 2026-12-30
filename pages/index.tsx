@@ -116,6 +116,10 @@ export default function IndexPage({ examples }: Props) {
     total: number;
   } | null>(null);
   const hoursFetchingRef = useRef(false);
+  // Generation token: bumped on list load / time-mode change to cancel
+  // in-flight hours batches and ignore stale responses.
+  const hoursGenRef = useRef(0);
+  const listGenRef = useRef(0);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -123,7 +127,9 @@ export default function IndexPage({ examples }: Props) {
   const popupRef = useRef<maplibregl.Popup | null>(null);
   const selectedRef = useRef<PlaceEntry | null>(null);
   selectedRef.current = selected;
-  // Latest filtered places, for map handlers created once on mount.
+  // Latest list / filtered places, for map handlers created once on mount.
+  const listRef = useRef<ListData | null>(null);
+  listRef.current = list;
   const filteredRef = useRef<PlaceEntry[]>([]);
 
   // ---- data loading ----
@@ -131,6 +137,9 @@ export default function IndexPage({ examples }: Props) {
   const loadList = useCallback(async (url: string) => {
     const trimmed = url.trim();
     if (!trimmed) return;
+    const gen = ++listGenRef.current;
+    hoursGenRef.current += 1;
+    hoursFetchingRef.current = false;
     setLoading(true);
     setError(null);
     setSelected(null);
@@ -146,6 +155,7 @@ export default function IndexPage({ examples }: Props) {
         stale?: boolean;
         fetchedAt?: string;
       };
+      if (gen !== listGenRef.current) return;
       if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
       setList(j.data as ListData);
       setCacheState({
@@ -160,10 +170,11 @@ export default function IndexPage({ examples }: Props) {
       next.searchParams.set('list', trimmed);
       window.history.replaceState(null, '', next.toString());
     } catch (e) {
+      if (gen !== listGenRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
       setList(null);
     } finally {
-      setLoading(false);
+      if (gen === listGenRef.current) setLoading(false);
     }
   }, []);
 
@@ -182,17 +193,25 @@ export default function IndexPage({ examples }: Props) {
     if (hoursFetchingRef.current) return;
     const missing = places.filter((p) => p.fid && !hoursRef.current[p.fid]);
     if (missing.length === 0) return;
+    const gen = hoursGenRef.current;
     hoursFetchingRef.current = true;
     setHoursProgress({ done: 0, total: missing.length });
     try {
       const merged = await fetchHoursBatch(places, hoursRef.current, {
-        onProgress: (p) => setHoursProgress(p),
+        onProgress: (p) => {
+          if (gen === hoursGenRef.current) setHoursProgress(p);
+        },
+        isCancelled: () => gen !== hoursGenRef.current,
       });
-      hoursRef.current = merged;
-      setHoursByFid({ ...merged });
+      if (gen === hoursGenRef.current) {
+        hoursRef.current = merged;
+        setHoursByFid({ ...merged });
+      }
     } finally {
-      hoursFetchingRef.current = false;
-      setHoursProgress(null);
+      if (gen === hoursGenRef.current) {
+        hoursFetchingRef.current = false;
+        setHoursProgress(null);
+      }
     }
   }, []);
 
@@ -203,6 +222,15 @@ export default function IndexPage({ examples }: Props) {
       void ensureHours(list.places);
     }
   }, [timeMode, list, ensureHours]);
+
+  // Switching back to "Any time" cancels any in-flight hours batch.
+  useEffect(() => {
+    if (timeMode === 'any') {
+      hoursGenRef.current += 1;
+      hoursFetchingRef.current = false;
+      setHoursProgress(null);
+    }
+  }, [timeMode]);
 
   const selectPlace = useCallback(async (place: PlaceEntry) => {
     setSelected(place);
@@ -427,8 +455,9 @@ export default function IndexPage({ examples }: Props) {
         layers: ['points'],
       });
       const position = features[0]?.properties?.position;
-      if (position === undefined || !list) return;
-      const place = list.places.find((p) => p.position === position);
+      const currentList = listRef.current;
+      if (position === undefined || !currentList) return;
+      const place = currentList.places.find((p) => p.position === position);
       if (place) void selectPlace(place);
     });
     map.on('mouseenter', 'clusters', () => {
@@ -490,7 +519,14 @@ export default function IndexPage({ examples }: Props) {
         `<strong>${escapeHtml(selected.name)}</strong><br>${escapeHtml(selected.address)}`,
       )
       .addTo(map);
-    popup.on('close', () => setSelected(null));
+    // Only clear selection when THIS popup is closed for the selected
+    // place; removing an old popup while switching places fires `close`
+    // too, and must not wipe the new selection.
+    popup.on('close', () => {
+      if (selectedRef.current?.position === selected.position) {
+        setSelected(null);
+      }
+    });
     popupRef.current = popup;
   }, [selected]);
 
@@ -776,7 +812,8 @@ export default function IndexPage({ examples }: Props) {
                 )}
                 {(timeMode === 'now' || timeMode === 'at') && (
                   <p className="hint">
-                    Open-now checks run in each place&apos;s own local time.
+                    Open-now checks run in each place&apos;s local time (derived
+                    from coordinates, approximate outside mapped regions).
                     Places without listed hours are hidden by this filter.
                   </p>
                 )}

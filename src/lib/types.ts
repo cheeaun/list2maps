@@ -14,8 +14,10 @@ export interface PlaceEntry {
   missing: string[];
   /** ISO country code derived from coordinates/address, e.g. "SG". */
   country: string | null;
-  /** IANA timezone for the place's country, e.g. "Asia/Singapore". */
+  /** IANA timezone for the place, e.g. "Asia/Singapore". */
   timezone: string | null;
+  /** True when the timezone was inferred approximately from coordinates. */
+  timezoneApprox: boolean;
 }
 
 export interface DayInterval {
@@ -65,3 +67,21 @@ export interface ListResponse extends ApiResult<ListData> {
 }
 
 export type HoursResponse = ApiResult<PlaceHours>;
+
+/** Parameters for a single /api/hours (or /api/hours-batch) lookup. */
+export interface HoursQuery {
+  fid: string;
+  name: string;
+  lat: number;
+  lng: number;
+  cid1?: string | null;
+  cid2?: string | null;
+  tz?: string;
+}
+
+export interface HoursBatchItemResult {
+  fid: string;
+  ok: boolean;
+  data?: PlaceHours;
+  error?: string;
+}

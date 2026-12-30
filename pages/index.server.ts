@@ -8,7 +8,7 @@ export const loader = defineHandler(async () => {
   return {
     examples: [
       {
-        label: 'SG vegetarian eats (585 places)',
+        label: 'SG vegetarian eats (591 places)',
         url: 'https://maps.app.goo.gl/JbTrPGaEyfKGRdkQ6',
       },
       {

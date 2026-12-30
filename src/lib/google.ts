@@ -8,6 +8,7 @@
 // route. Rating / review count / category are NOT in either response.
 
 import { countryAndTimezone } from './geo';
+import { FID_RE, ValidationError, validateListInput, validateRedirectLocation } from './validation';
 import type { ListData, OpeningHours, PlaceEntry, PlaceHours } from './types';
 
 const UA =
@@ -104,12 +105,14 @@ export function extractListId(input: string): string | null {
  */
 export async function resolveListId(input: string): Promise<string> {
   const trimmed = input.trim();
+  validateListInput(trimmed);
   const direct = extractListId(trimmed);
   if (direct) return direct;
-  // Short link (or anything else): fetch without following redirects,
-  // read the Location header.
+  // Short link (or anything else on Google): fetch without following
+  // redirects, read the Location header.
   const resp = await fetch(trimmed, { redirect: 'manual' });
   const loc = resp.headers.get('location') ?? '';
+  validateRedirectLocation(loc);
   const fromRedirect = extractListId(loc);
   if (fromRedirect) return fromRedirect;
   // Some short links answer 200 with a JS redirect page; the deep link
@@ -135,15 +138,14 @@ function listPageUrl(listId: string): string {
   );
 }
 
-async function fetchListEntries(listId: string): Promise<unknown[]> {
+async function fetchListRaw(listId: string): Promise<unknown[]> {
   const pb = GETLIST_PB_TEMPLATE.replace('{LIST_ID}', listId);
   const url =
     GETLIST_URL +
     '?authuser=0&hl=en&gl=us&pb=' +
     encodeURIComponent(pb);
   try {
-    const data = (await getJson(url)) as unknown[];
-    return (data[0] as unknown[])[8] as unknown[];
+    return (await getJson(url)) as unknown[];
   } catch (err) {
     // Hardcoded pb may have gone stale; extract a fresh one from the
     // list page, as the Python script does.
@@ -163,12 +165,11 @@ async function fetchListEntries(listId: string): Promise<unknown[]> {
       GETLIST_URL +
       '?authuser=0&hl=en&gl=us&pb=' +
       encodeURIComponent(freshPb);
-    const data = (await getJson(retryUrl)) as unknown[];
-    return (data[0] as unknown[])[8] as unknown[];
+    return (await getJson(retryUrl)) as unknown[];
   }
 }
 
-/** Best-effort list title from the list page's HTML. */
+/** Best-effort list title from the list page's HTML (fallback only). */
 export async function fetchListTitle(listId: string): Promise<string | null> {
   try {
     const resp = await fetch(listPageUrl(listId), {
@@ -176,17 +177,16 @@ export async function fetchListTitle(listId: string): Promise<string | null> {
     });
     if (!resp.ok) return null;
     const html = await resp.text();
-    const og = html.match(
-      /<meta[^>]+property="og:title"[^>]+content="([^"]+)"/i,
-    );
+    const attr = /<meta[^>]+(?:property="og:title"[^>]+content="([^"]+)"|content="([^"]+)"[^>]+property="og:title")/i;
+    const og = html.match(attr);
     if (og) {
-      const title = decodeHtml(og[1]);
-      return title === 'Google Maps' ? null : title;
+      const title = decodeHtml(og[1] ?? og[2] ?? '');
+      return title && title !== 'Google Maps' ? title : null;
     }
     const title = html.match(/<title>([^<]+)<\/title>/i);
     if (title) {
       const clean = decodeHtml(title[1].replace(/ - Google Maps$/, ''));
-      return clean === 'Google Maps' ? null : clean;
+      return clean && clean !== 'Google Maps' ? clean : null;
     }
     return null;
   } catch {
@@ -238,7 +238,7 @@ function parseListEntry(entry: unknown, position: number): PlaceEntry {
   if (lat === null || lng === null) missing.push('coordinates');
   if (cid[0] === null || cid[1] === null) missing.push('CID');
   if (!fid) missing.push('/g/ feature id');
-  const { country, timezone } = countryAndTimezone(
+  const { country, timezone, approx } = countryAndTimezone(
     lat,
     lng,
     shortAddress || fullAddress,
@@ -255,14 +255,20 @@ function parseListEntry(entry: unknown, position: number): PlaceEntry {
     missing,
     country,
     timezone,
+    timezoneApprox: approx,
   };
 }
 
 /** One getlist call -> the whole list, in list order. */
 export async function fetchList(listId: string): Promise<ListData> {
-  const rawEntries = await fetchListEntries(listId);
+  const data = await fetchListRaw(listId);
+  const root = Array.isArray(data[0]) ? (data[0] as unknown[]) : [];
+  const rawEntries = Array.isArray(root[8]) ? (root[8] as unknown[]) : [];
   const places = rawEntries.map((e, i) => parseListEntry(e, i + 1));
-  const title = await fetchListTitle(listId);
+  const title =
+    typeof root[4] === 'string' && root[4].trim()
+      ? decodeHtml(root[4])
+      : await fetchListTitle(listId);
   return {
     listId,
     title,
@@ -280,22 +286,22 @@ function toHex(n: string): string {
 function buildPlacePb(place: {
   cid: [string | null, string | null];
   name: string;
-  lat: number | null;
-  lng: number | null;
-  fid: string | null;
+  lat: number;
+  lng: number;
+  fid: string;
 }): string {
+  // '!' is a protobuf delimiter in pb strings; encodeURIComponent leaves
+  // it literal, so escape it explicitly to avoid parameter injection.
+  const safeName = encodeURIComponent(place.name).replace(/!/g, '%21');
   const cid = `0x${toHex(place.cid[0]!)}:0x${toHex(place.cid[1]!)}`;
   return PB_TEMPLATE.replace(
     '0x31da1172dd21a683:0x19c826d75529766',
     cid,
   )
-    .replace(
-      'Seng+Huat+Mushroom+Minced+Meat+Noodles',
-      encodeURIComponent(place.name),
-    )
+    .replace('Seng+Huat+Mushroom+Minced+Meat+Noodles', safeName)
     .replaceAll('103.7433564', String(place.lng))
     .replaceAll('1.3848149', String(place.lat))
-    .replace('/g/11j2__w6jy', place.fid!);
+    .replace('/g/11j2__w6jy', place.fid);
 }
 
 function findDayRows(node: unknown, out: unknown[][]): void {
@@ -469,13 +475,10 @@ export function parseHours(
       }
     }
   }
-  const weekStart = new Date(dates[0][0], dates[0][1] - 1, dates[0][2]);
-  const weekEnd = new Date(
-    dates[dates.length - 1][0],
-    dates[dates.length - 1][1] - 1,
-    dates[dates.length - 1][2],
-  );
-  const iso = (dt: Date) => dt.toISOString().slice(0, 10);
+  // Format from the parsed date parts rather than `new Date(y, m-1, d)`
+  // + toISOString(), which shifts the date back a day on UTC+ hosts.
+  const iso = (d: number[]) =>
+    `${d[0]}-${String(d[1]).padStart(2, '0')}-${String(d[2]).padStart(2, '0')}`;
   let note = '';
   const labels = Object.keys(holidayDays);
   if (labels.length > 0) {
@@ -489,8 +492,8 @@ export function parseHours(
   return {
     hours: {
       timezone,
-      week_start: iso(weekStart),
-      week_end: iso(weekEnd),
+      week_start: iso(dates[0]),
+      week_end: iso(dates[dates.length - 1]),
       by_day: byDay,
       text_by_day: textByDay,
     },
@@ -510,7 +513,22 @@ export interface HoursRequest {
 
 /** One preview/place call -> parsed hours for one place. */
 export async function fetchPlaceHours(req: HoursRequest): Promise<PlaceHours> {
-  const pb = buildPlacePb(req);
+  if (!FID_RE.test(req.fid)) {
+    throw new ValidationError('Invalid /g/ feature id.');
+  }
+  if (req.cid[0] === null || req.cid[1] === null) {
+    throw new ValidationError('Missing CID for place hours.');
+  }
+  const { lat, lng } = req;
+  if (
+    typeof lat !== 'number' ||
+    typeof lng !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng)
+  ) {
+    throw new ValidationError('Missing coordinates for place hours.');
+  }
+  const pb = buildPlacePb({ ...req, lat, lng, fid: req.fid });
   const url =
     PLACE_URL +
     '?authuser=0&hl=en&gl=us&q=' +

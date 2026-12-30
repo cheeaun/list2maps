@@ -13,8 +13,15 @@
 import { defineHandler } from 'void';
 import { swrGet } from '../../src/lib/cache';
 import { extractListId, fetchList, resolveListId } from '../../src/lib/google';
+import { checkRateLimit, clientIp } from '../../src/lib/ratelimit';
+import { ValidationError, validateListInput } from '../../src/lib/validation';
 
 export const GET = defineHandler(async (c) => {
+  const limit = checkRateLimit('list', clientIp((n) => c.req.header(n)), 60);
+  if (!limit.ok) {
+    c.header('Retry-After', String(limit.retryAfter));
+    return c.json({ error: 'Too many requests. Try again shortly.' }, 429);
+  }
   const input = c.req.query('url') ?? c.req.query('id');
   if (!input) {
     return c.json(
@@ -26,13 +33,15 @@ export const GET = defineHandler(async (c) => {
     );
   }
   try {
+    validateListInput(input);
     // A google.com/maps URL or bare id carries the list id directly.
     let listId = extractListId(input);
     if (!listId) {
       // A maps.app.goo.gl short link needs one redirect lookup; cache it.
+      const trimmed = input.trim();
       const resolved = await swrGet(
-        `resolve:${input}`,
-        () => resolveListId(input),
+        `resolve:${trimmed}`,
+        () => resolveListId(trimmed),
         c,
       );
       listId = resolved.data;
@@ -46,6 +55,9 @@ export const GET = defineHandler(async (c) => {
       fetchedAt: result.fetchedAt,
     });
   } catch (err) {
+    if (err instanceof ValidationError) {
+      return c.json({ error: err.message }, 400);
+    }
     const message = err instanceof Error ? err.message : String(err);
     return c.json({ error: message }, 502);
   }

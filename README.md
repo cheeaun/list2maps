@@ -11,13 +11,13 @@ clustered markers, search, country filter, open-now / open-at filters
 judged in each place's own local time, GeoJSON + CSV export, and a
 shareable `/?list=<link>` URL for the converted list.
 
-![A 585-place vegetarian list across Singapore, clustered on OpenFreeMap](verify-list1-overview.png)
+![A 591-place vegetarian list across Singapore, clustered on OpenFreeMap](verify-list1-overview.png)
 
 No Google account, no API key, no app to install.
 
 ## Try it
 
-- [SG vegetarian eats — 585 places](https://maps.app.goo.gl/JbTrPGaEyfKGRdkQ6)
+- [SG vegetarian eats — 591 places](https://maps.app.goo.gl/JbTrPGaEyfKGRdkQ6)
 - [SG public spaces (POPS) — 34 places](https://maps.app.goo.gl/pqa6pHk9wDWgr5RP8)
 
 ## Features
@@ -25,12 +25,14 @@ No Google account, no API key, no app to install.
 - **Every place, one call** — a single `getlist` fetch returns the
   whole list: name, address, coordinates, CID and `/g/` feature id.
 - **Opening hours on demand** — one `preview/place` call per place,
-  fetched lazily when you select a place or use a time filter.
-  Places without a `/g/` id (custom pins) stay in the list and are
-  marked as having no hours.
+  fetched lazily in cancellable batches of 20 when you select a place
+  or use a time filter. Places without a `/g/` id or CID (custom pins)
+  stay in the list and are marked as having no hours.
 - **Time filters that respect timezones** — "Open now" and "Open at
   [time] for [1–6 hours]" are evaluated in each place's local time,
-  including overnight hours.
+  including overnight hours. Timezones are derived from coordinates
+  (approximate outside mapped regions), with longitude bands for large
+  countries.
 - **Four basemaps** — Liberty, Bright, Positron, Fiord (dark).
 - **Export** — the filtered list as GeoJSON or CSV; copy a share link
   for the current list.
@@ -50,8 +52,9 @@ Browser ── /api/list?url=<shared list link> ──► Worker
   │                                              │  (maps.app.goo.gl → list id)
   │                                              ├─ getlist: whole list, 1 call
   │                                              └─ KV cache (SWR, 4h fresh)
-  └── /api/hours?fid=… ──► Worker ──► preview/place: 7-day hours, 1 call/place
-                            └─ KV cache per place (SWR, 4h fresh)
+  └── /api/hours-batch (POST) ──► Worker ──► preview/place: 7-day hours, 1 call/place
+        └─ /api/hours?fid=… for single places
+             └─ KV cache per place (SWR, 4h fresh)
 ```
 
 Built with [Void](https://void.cloud/) (Vite + React on Cloudflare
@@ -69,6 +72,11 @@ mobile-friendly (map on top, list below, page scrolls).
   so the app doesn't show or filter by them.
 - Hours are always the **current week**; the 4h cache keeps them
   fresh enough for a day's browsing, not for archival.
+- Timezones are inferred from coordinates (with longitude bands for
+  large countries and a fixed-offset fallback elsewhere), so DST and
+  regional border transitions can be approximate.
+- Public API routes have best-effort per-isolate rate limits and
+  restrict outbound link fetches to Google hosts.
 - The pb template for place details can go stale: if hours fetches
   start failing across the board, capture a fresh one from any place
   page's `/maps/preview/place` preload link and replace `PB_TEMPLATE`
@@ -81,7 +89,7 @@ mobile-friendly (map on top, list below, page scrolls).
 npm install
 npm run dev        # http://localhost:5173 (Void dev server + local KV)
 npm run build      # production build (Worker + client bundles)
-npm run typecheck  # tsc --noEmit
+npm run typecheck  # runs `void prepare`, then tsc --noEmit
 ```
 
 Local dev note: workerd (the Workers runtime behind `vite dev`)
@@ -99,10 +107,11 @@ work anyway:
 
 Two dev gotchas worth knowing:
 
-- Vite's dep optimizer doesn't pre-bundle MapLibre's worker, so in
-  dev the worker URL 404s and the map stays blank; `vite.config.ts`
-  sets `optimizeDeps.exclude: ['maplibre-gl']` to fix it (production
-  build bundles the worker fine either way).
+- MapLibre v6 computes its worker URL at runtime, so Vite doesn't emit
+  the worker in dev or production on its own. `vite.config.ts` sets
+  `optimizeDeps.exclude: ['maplibre-gl']` for dev, and `pages/index.tsx`
+  imports `maplibre-gl-worker.mjs?url` and calls `setWorkerUrl` so the
+  worker asset is emitted in both dev and production.
 - Google emits exactly `0,0` for places with no coordinates; the
   parser (`parseListEntry`) treats 0,0 as missing, and the client
   (`hasCoords`) double-guards it, or `fitBounds` would span the
@@ -126,7 +135,8 @@ workflow (needs a `CLOUDFLARE_API_TOKEN` repo secret).
 - `pages/index.server.ts` — client-mounted shell (`ssr = false`) +
   loader with the example lists.
 - `routes/api/list.ts` — `GET /api/list?url=…`
-- `routes/api/hours.ts` — `GET /api/hours?fid=…&name=…&lat=…&lng=…`
+- `routes/api/hours.ts` — `GET /api/hours?fid=…&name=…&lat=…&lng=…&cid1=…&cid2=…`
+- `routes/api/hours-batch.ts` — `POST /api/hours-batch` (up to 20 places).
 - `routes/api/debug-seed.dev.ts` — dev-only KV seeding (see above).
 - `scripts/harness/harness.ts` — Node harness: runs the real server
   lib against live Google data and dumps a KV manifest for seeding.
@@ -134,8 +144,10 @@ workflow (needs a `CLOUDFLARE_API_TOKEN` repo secret).
 - `src/lib/google.ts` — resolve + getlist + preview/place + hours
   parser (ported from the proven Want-to-go regenerate script).
 - `src/lib/cache.ts` — SWR over `void/kv` (4h fresh / 24h stale).
-- `src/lib/geo.ts` — country + timezone from coordinates.
+- `src/lib/geo.ts` — country + IANA timezone from coordinates/address.
 - `src/lib/time.ts` — open-now / open-at evaluation per timezone.
-- `src/lib/hours-client.ts` — client hours fetching + batching.
+- `src/lib/hours-client.ts` — client hours fetching + cancellable batching.
+- `src/lib/validation.ts`, `src/lib/ratelimit.ts` — API input checks and
+  best-effort rate limiting.
 - `verify-*.png` — screenshot verification captures (real data, both
   example lists).

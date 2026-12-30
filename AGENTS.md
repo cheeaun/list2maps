@@ -24,21 +24,26 @@ manual for the next session.
   list id), then one `getlist` call for the whole list.
 - `routes/api/hours.ts` — `GET /api/hours?fid=…`: one
   `preview/place` call per place, 7-day hours + ChIJ place id.
+- `routes/api/hours-batch.ts` — `POST /api/hours-batch`: up to 20
+  places per request, bounded concurrency, per-fid SWR cache.
 - `src/lib/google.ts` — resolve + getlist + preview/place + hours
   parser. Ported from the proven Want-to-go regenerate script.
 - `src/lib/cache.ts` — SWR over `void/kv`: 4h fresh, 24h stale with
   background refresh via `executionCtx.waitUntil`.
-- `src/lib/geo.ts` — country + IANA timezone from coordinates.
+- `src/lib/geo.ts` — country + IANA timezone from coordinates/address
+  (longitude bands for large countries, fixed-offset fallback).
 - `src/lib/time.ts` — open-now / open-at evaluation per timezone.
+- `src/lib/validation.ts`, `src/lib/ratelimit.ts` — Google-only link
+  allowlist, input bounds, pb-injection guards, per-isolate rate limits.
 - `routes/api/debug-seed.dev.ts` — dev-only KV seeding (`.dev`
   suffix, never ships).
 
 ## Data source caveats
 
 - The list/hours endpoints are Google Maps' **undocumented internal
-  endpoints** (against Maps ToS; caveat is in the UI fine print and
-  the README). Rating, review count and category are NOT in either
-  response — never claim to show or filter by them.
+  endpoints** (against Maps ToS; caveat is in the README). Rating,
+  review count and category are NOT in either response — never claim
+  to show or filter by them.
 - Hours are always the current week; the pb template can go stale —
   see the README's caveat section for the refresh procedure.
 
@@ -52,7 +57,22 @@ manual for the next session.
   The `load` / `style.load` handlers are created once; they read the
   latest filtered places via `filteredRef` and a shared `pushData`,
   so data lands whichever of style-load / list-load wins the race.
-  A stale-closure version of this shipped empty markers.
+  A stale-closure version of this shipped empty markers. The same
+  applies to `map.on('click', 'points', ...)`: it reads `listRef`,
+  not the `list` state captured on mount (which was `null` forever,
+  so clicking a marker did nothing).
+- **MapLibre `Popup.remove()` fires `close` even when called by us.**
+  Guard `popup.on('close', () => setSelected(null))` with an identity
+  check against `selectedRef.current`; otherwise removing the old
+  popup while selecting a new place clears the new selection.
+- **Cancel hours batches on list/mode changes.** `hoursGenRef` and
+  `listGenRef` guard against stale responses and overlapping batches;
+  `fetchHoursBatch` uses `/api/hours-batch` and omits transient
+  failures from its result map so they can be retried (never cache a
+  failed fetch as `not_listed`).
+- **`npm run typecheck` runs `void prepare` first** (`pretypecheck`),
+  otherwise `tsc` fails on a fresh clone with a missing
+  `.void/tsconfig.json`.
 - **Vite dev needs `optimizeDeps.exclude: ['maplibre-gl']`** — the
   dep optimizer doesn't pre-bundle MapLibre's worker, so in dev the
   worker URL 404s and the map stays blank. Production does NOT bundle

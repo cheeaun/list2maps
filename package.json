@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "deploy": "void deploy",
+    "pretypecheck": "void prepare",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
